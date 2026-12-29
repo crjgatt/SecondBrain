@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Second Brain test editor</title>
+<style>
+  /* Colours live here so they are easy to change. The second set is dark mode. */
+  :root { color-scheme: light dark; --bg:#f6f8f7; --panel:#fff; --text:#1d2724; --line:#c9d3cf; --accent:#17685a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161d1b; --panel:#1f2826; --text:#e5ece9; --line:#3b4845; --accent:#6fc7b4; }
+  }
+  body { margin:0; padding:12px; background:var(--bg); color:var(--text); font:16px system-ui, sans-serif; }
+  button, input, textarea { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px 12px; }
+  button { cursor:pointer; }
+  button:disabled { opacity:.4; cursor:default; }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  main { display:grid; grid-template-columns:240px 1fr; gap:12px; }
+  @media (max-width:650px) { main { grid-template-columns:1fr; } }
+  #files { list-style:none; margin:0; padding:0; max-height:70vh; overflow:auto; }
+  #files button { width:100%; text-align:left; margin-bottom:4px; overflow-wrap:anywhere; }
+  #files button.open { border-color:var(--accent); border-width:2px; }
+  textarea { width:100%; height:60vh; box-sizing:border-box; font-family:ui-monospace, Consolas, monospace; }
+  #status { color:var(--accent); min-height:1.5em; }
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <input id="client" placeholder="Google Client ID" aria-label="Google Client ID">
+  <input id="foldername" value="SecondBrainTest" aria-label="Drive folder name">
+</div>
+<div class="bar">
+  <button id="choose">Connect to Drive</button>
+  <button id="refresh" disabled>Refresh list</button>
+  <button id="create" disabled>New file</button>
+  <button id="save" disabled>Save</button>
+  <button id="remove" disabled>Delete</button>
+</div>
+<div id="status">Enter your Client ID, then connect.</div>
+<main>
+  <ul id="files"></ul>
+  <textarea id="editor" disabled aria-label="File contents"></textarea>
+</main>
+
+<!-- Google's sign-in library -->
+<script src="https://accounts.google.com/gsi/client"></script>
+<script>
+// ---------- What the app remembers while it is open ----------
+let folder = null;     // the Drive folder: { id, name }
+let token = null;      // temporary pass from Google (lasts about an hour)
+let ids = new Map();   // file name shown in the list -> Drive file ID
+let openName = null;   // name of the file in the editor
+let diskText = "";     // that file's text as we last read or wrote it
+let dirty = false;     // true when there are unsaved edits
+
+const $ = (id) => document.getElementById(id);   // shortcut to find elements
+const say = (message) => { $("status").textContent = message; };
+
+// ---------- Storage: the only code that talks to Google Drive ----------
+const API = "https://www.googleapis.com/drive/v3/files";
+
+// Send one request to Drive, with our pass attached
+async function api(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    cache: "no-store",   // always get the latest version
+    headers: { ...options.headers, Authorization: "Bearer " + token },
+  });
+  if (response.status === 401) throw new Error("Sign-in expired. Press Connect again, then retry.");
+  if (!response.ok) {
+    const error = new Error("Drive error " + response.status + ": " + await response.text());
+    if (response.status === 404) error.name = "NotFoundError";
+    throw error;
+  }
+  return response;
+}
+
+// Search Drive. Results arrive in pages, so keep asking until there are no more.
+async function search(query) {
+  let found = [], page = "";
+  do {
+    const params = new URLSearchParams({ q: query, pageSize: 1000,
+      fields: "nextPageToken,files(id,name)", pageToken: page });
+    const data = await (await api(API + "?" + params)).json();
+    found = found.concat(data.files);
+    page = data.nextPageToken || "";
+  } while (page);
+  return found;
+}
+
+async function listFiles() {
+  const files = await search(`'${folder.id}' in parents and trashed = false`);
+  ids = new Map();
+  for (const file of files) {
+    if (!file.name.endsWith(".md")) continue;
+    // Drive allows two files with the same name, so number any repeats
+    let label = file.name, n = 2;
+    while (ids.has(label)) label = file.name.replace(/\.md$/, ` [${n++}].md`);
+    ids.set(label, file.id);
+  }
+  return [...ids.keys()].sort();
+}
+
+function notFound() {
+  const error = new Error("That file is no longer in Drive. Refresh the list.");
+  error.name = "NotFoundError";
+  return error;
+}
+
+async function readFile(name) {
+  const id = ids.get(name);
+  if (!id) throw notFound();
+  const info = await (await api(`${API}/${id}?fields=modifiedTime,trashed`)).json();
+  if (info.trashed) { ids.delete(name); throw notFound(); }
+  const text = await (await api(`${API}/${id}?alt=media`)).text();
+  return { text, modified: new Date(info.modifiedTime) };
+}
+
+async function writeFile(name, text) {
+  let id = ids.get(name);
+  if (!id) {   // a new file: create it first, then fill it
+    const response = await api(API, { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, parents: [folder.id], mimeType: "text/markdown" }) });
+    id = (await response.json()).id;
+    ids.set(name, id);
+  }
+  await api(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
+    { method: "PATCH", headers: { "Content-Type": "text/markdown" }, body: text });
+}
+
+// Moves the file to Drive's trash, so it can be recovered
+async function deleteFile(name) {
+  await api(`${API}/${ids.get(name)}`, { method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ trashed: true }) });
+  ids.delete(name);
+}
+
+// ---------- Screen updates ----------
+async function showList() {
+  const names = await listFiles();
+  $("files").replaceChildren(...names.map((name) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.textContent = name;
+    button.className = name === openName ? "open" : "";
+    button.onclick = () => safely(() => openFile(name));
+    item.append(button);
+    return item;
+  }));
+}
+function setEditor(name, text) {
+  openName = name;
+  diskText = text;
+  dirty = false;
+  $("editor").value = text;
+  $("editor").disabled = name === null;
+  $("save").disabled = $("remove").disabled = name === null;
+}
+
+// Ask before throwing away unsaved typing
+const okToLeave = () => !dirty || confirm("Discard your unsaved changes?");
+
+// Run an action and show any error instead of failing silently
+async function safely(action) {
+  try { await action(); }
+  catch (error) { if (error.name !== "AbortError") say("Problem: " + error.message); }
+}
+
+// ---------- Actions ----------
+// Opens Google's sign-in window and waits for the temporary pass
+function signIn(clientId) {
+  return new Promise((resolve, reject) => {
+    google.accounts.oauth2.initTokenClient({
+      client_id: clientId,
+      scope: "https://www.googleapis.com/auth/drive",
+      callback: (r) => r.error ? reject(new Error(r.error)) : resolve(r.access_token),
+      error_callback: (e) => reject(new Error(e.message || e.type)),
+    }).requestAccessToken();
+  });
+}
+
+async function chooseFolder() {
+  const clientId = $("client").value.trim();
+  if (!clientId) return say("Paste your Client ID first.");
+  token = await signIn(clientId);
+  try { localStorage.setItem("clientId", clientId); } catch {}   // remember it on this device
+
+  const wanted = $("foldername").value.trim();
+  // Reconnecting to the same folder keeps what you're typing
+  if (folder && folder.name === wanted) return say("Reconnected.");
+  if (!okToLeave()) return;
+  const safeName = wanted.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const matches = await search(`name = '${safeName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
+  if (matches.length !== 1) return say(`Found ${matches.length} folders with that name. There needs to be exactly one.`);
+  folder = matches[0];
+  setEditor(null, "");
+  $("refresh").disabled = $("create").disabled = false;
+  await showList();
+  say("Connected to " + folder.name);
+}
+
+async function openFile(name) {
+  if (!okToLeave()) return;
+  const { text, modified } = await readFile(name);   // always read fresh from disk
+  setEditor(name, text);
+  await showList();
+  say(`Opened ${name}. Last changed ${modified.toLocaleString()}.`);
+}
+
+async function createNew() {
+  if (!okToLeave()) return;
+  const typed = prompt("Name for the new file:");
+  if (!typed) return;
+  // Remove characters that aren't allowed in file names
+  const name = typed.replace(/[\\/:*?"<>|]/g, "").trim().replace(/\.md$/i, "") + ".md";
+  if ((await listFiles()).includes(name)) return say("A file with that name already exists.");
+  await writeFile(name, "");
+  dirty = false;
+  await openFile(name);
+}
+
+async function save() {
+  if (openName === null) return;
+  // Text boxes drop Windows line endings, so put them back if the file had them
+  let text = $("editor").value;
+  if (diskText.includes("\r\n")) text = text.replace(/\n/g, "\r\n");
+
+  // Has another device changed or deleted the file since we read it?
+  let current = null;
+  try { current = (await readFile(openName)).text; }
+  catch (error) { if (error.name !== "NotFoundError") throw error; }
+
+  let target = openName;
+  if (current !== diskText) {
+    // Don't overwrite: save your version as a separate copy
+    target = openName.replace(/\.md$/, ` (conflict ${Date.now()}).md`);
+  }
+  await writeFile(target, text);
+  const conflicted = target !== openName;
+  setEditor(target, text);
+  await showList();
+  say(conflicted ? "The file changed elsewhere, so your version was saved as a copy."
+                 : "Saved at " + new Date().toLocaleTimeString());
+}
+
+async function removeOpen() {
+  if (!confirm(`Delete ${openName}?`)) return;
+  await deleteFile(openName);
+  setEditor(null, "");
+  await showList();
+  say("File deleted.");
+}
+
+// ---------- Connect buttons and keys to actions ----------
+$("choose").onclick = () => safely(chooseFolder);
+$("refresh").onclick = () => safely(async () => { await showList(); say("List refreshed."); });
+$("create").onclick = () => safely(createNew);
+$("save").onclick = () => safely(save);
+$("remove").onclick = () => safely(removeOpen);
+$("editor").oninput = () => { dirty = true; say("Unsaved changes"); };
+
+// Fill in the Client ID used last time
+try { $("client").value = localStorage.getItem("clientId") || ""; } catch {}
+
+// Ctrl+S saves
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && event.key.toLowerCase() === "s") { event.preventDefault(); safely(save); }
+});
+
+// Warn before closing the tab with unsaved changes
+window.addEventListener("beforeunload", (event) => { if (dirty) event.preventDefault(); });
+</script>
+</body>
+</html>
